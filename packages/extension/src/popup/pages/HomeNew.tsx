@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Settings, User, Clock, X, Download, Info } from 'lucide-react'
+import { Settings, User, Clock, X, Download, Info, RotateCw } from 'lucide-react'
 import { useSyncStore } from '../stores/sync'
 import { SettingsDrawer } from '../components/SettingsDrawer'
 import { SyncDialog } from '@/components/sync-dialog'
@@ -148,6 +148,15 @@ export function HomeNew() {
           >
             <Info className="w-3.5 h-3.5" />
             <span className="text-[10px] text-muted-foreground leading-none">关于</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => chrome.runtime.reload()}
+            title="重新加载插件"
+            className="flex flex-col items-center gap-0.5 px-2 py-1 rounded-lg hover:bg-muted transition-colors"
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+            <span className="text-[10px] text-muted-foreground leading-none">刷新</span>
           </button>
           <button
             onClick={() => {

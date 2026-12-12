@@ -48,6 +48,17 @@ import {
   SspaiAdapter,
 } from '@wechatsync/core'
 
+import { DayuAdapter } from './platforms/dayu'
+import { DouyinAdapter } from './platforms/douyin'
+import { JianshuAdapter } from './platforms/jianshu'
+import { NeteaseAdapter } from './platforms/netease'
+import { SmzdmAdapter } from './platforms/smzdm'
+import { SohuFocusAdapter } from './platforms/sohufocus'
+import { ToutiaoAdapter } from './platforms/toutiao'
+import { XAdapter } from './platforms/x'
+import { XiaohongshuAdapter } from './platforms/xiaohongshu'
+import { YidianAdapter } from './platforms/yidian'
+
 // 私有适配器 - private/ 目录通过 git submodule 管理
 const privateModules = import.meta.glob<Record<string, unknown>>(
   '@wechatsync/core/adapters/platforms/private/*.ts',
@@ -102,6 +113,16 @@ const ADAPTER_CLASSES: AdapterConstructor[] = [
   EastmoneyAdapter,
   AliyunAdapter,
   SspaiAdapter,
+  DayuAdapter,
+  DouyinAdapter,
+  JianshuAdapter,
+  NeteaseAdapter,
+  SmzdmAdapter,
+  SohuFocusAdapter,
+  ToutiaoAdapter,
+  XAdapter,
+  XiaohongshuAdapter,
+  YidianAdapter,
   ...getPrivateAdapters(),
 ]
 
@@ -185,7 +206,9 @@ const AUTH_CACHE_KEY = 'authCache'
 const AUTH_CACHE_TTL_AUTHENTICATED = 5 * 60 * 1000 // 已登录：5 分钟缓存
 const AUTH_CACHE_TTL_UNAUTHENTICATED = 30 * 1000 // 未登录：30 秒缓存（用户可能随时登录）
 const AUTH_CHECK_CONCURRENCY = 5 // 并行检查数量
-const AUTH_CHECK_TIMEOUT = 10 * 1000 // 单个平台认证检查超时：10 秒
+const AUTH_CHECK_TIMEOUT = 15 * 1000 // 单个平台认证检查超时：15 秒（部分站点首次 TLS 握手较慢）
+const AUTH_TIMEOUT_CACHE_TTL = 2 * 60 * 1000 // 超时/网络失败的结果多缓存一会，避免反复卡满超时
+const AUTH_TIMEOUT_PATTERN = /超时|timeout/i
 const PUBLISH_TIMEOUT = 10 * 60 * 1000 // 单个平台发布超时：10 分钟（包含图片上传）
 
 /**
@@ -216,6 +239,15 @@ interface AuthCacheItem {
 
 interface AuthCache {
   [platformId: string]: AuthCacheItem
+}
+
+/** 根据上一次结果决定缓存时长：超时结果缓存更久，避免每个弹窗都重新等待超时 */
+function getAuthCacheTTL(cached?: AuthCacheItem): number {
+  if (!cached) return AUTH_CACHE_TTL_UNAUTHENTICATED
+  if (cached.isAuthenticated) return AUTH_CACHE_TTL_AUTHENTICATED
+  return cached.error && AUTH_TIMEOUT_PATTERN.test(cached.error)
+    ? AUTH_TIMEOUT_CACHE_TTL
+    : AUTH_CACHE_TTL_UNAUTHENTICATED
 }
 
 /**
@@ -261,7 +293,7 @@ export async function checkAllPlatformsAuth(forceRefresh = false) {
   // 第一步：分离缓存命中和需要检查的平台
   for (const meta of metas) {
     const cached = cache[meta.id]
-    const cacheTTL = cached?.isAuthenticated ? AUTH_CACHE_TTL_AUTHENTICATED : AUTH_CACHE_TTL_UNAUTHENTICATED
+    const cacheTTL = getAuthCacheTTL(cached)
     const cacheValid = cached && (now - cached.timestamp < cacheTTL) && !forceRefresh
 
     if (cacheValid) {
@@ -315,19 +347,25 @@ export async function checkAllPlatformsAuth(forceRefresh = false) {
           }
           return { ...meta, isAuthenticated: false, error: 'Adapter not found' }
         } catch (error) {
-          logger.error(`${meta.id} auth error:`, error)
+          const message = (error as Error).message
+          // 超时属于网络问题，不是插件故障，降级为 warn，避免控制台刷 error
+          if (AUTH_TIMEOUT_PATTERN.test(message)) {
+            logger.warn(`${meta.id} auth check timed out: ${message}`)
+          } else {
+            logger.error(`${meta.id} auth error:`, error)
+          }
 
           // 缓存错误状态
           cache[meta.id] = {
             isAuthenticated: false,
-            error: (error as Error).message,
+            error: message,
             timestamp: now,
           }
 
           return {
             ...meta,
             isAuthenticated: false,
-            error: (error as Error).message,
+            error: message,
           }
         }
       }))

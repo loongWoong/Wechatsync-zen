@@ -26,7 +26,7 @@ export class ExtensionRuntime implements RuntimeInterface {
     try {
       const response = await fetch(url, {
         ...options,
-        credentials: 'include',
+        credentials: options?.credentials ?? 'include',
         signal: controller.signal,
       })
       return response
@@ -212,20 +212,32 @@ export class ExtensionRuntime implements RuntimeInterface {
 
     async waitForLoad(tabId: number, timeout = 30000): Promise<void> {
       return new Promise((resolve, reject) => {
-        const timeoutId = setTimeout(() => {
+        let settled = false
+        const cleanup = () => {
+          clearTimeout(timeoutId)
           chrome.tabs.onUpdated.removeListener(listener)
-          reject(new Error('Tab load timeout'))
-        }, timeout)
-
-        const listener = (updatedTabId: number, info: chrome.tabs.TabChangeInfo) => {
-          if (updatedTabId === tabId && info.status === 'complete') {
-            clearTimeout(timeoutId)
-            chrome.tabs.onUpdated.removeListener(listener)
-            // 额外等待让页面 JS 初始化
-            setTimeout(resolve, 1000)
-          }
         }
+        const loaded = () => {
+          if (settled) return
+          settled = true
+          cleanup()
+          setTimeout(resolve, 1000)
+        }
+        const fail = (error: unknown) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(error)
+        }
+        const listener = (updatedTabId: number, info: chrome.tabs.TabChangeInfo) => {
+          if (updatedTabId === tabId && info.status === 'complete') loaded()
+        }
+        const timeoutId = setTimeout(() => fail(new Error('Tab load timeout')), timeout)
         chrome.tabs.onUpdated.addListener(listener)
+        // 注册监听后检查当前状态，覆盖复用标签页和刚完成加载的标签页。
+        chrome.tabs.get(tabId).then(tab => {
+          if (tab.status === 'complete') loaded()
+        }, fail)
       })
     },
 

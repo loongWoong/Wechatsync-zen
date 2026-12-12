@@ -15,6 +15,7 @@
 import { extractArticle as extractWithReader, ReaderResult } from '../lib/reader'
 import { htmlToMarkdownNative, type PreprocessConfig } from '@wechatsync/core'
 import { createLogger } from '../lib/logger'
+import { parseExtensionMessage, isFromExtensionFrame } from '../lib/postMessage'
 import { preprocessContentDOM, preprocessForPlatform, backupAndSimplifyCodeBlocks, restoreCodeBlocks, type PreprocessResult } from '../lib/content-processor'
 import { createSyncFab } from '../lib/fab'
 
@@ -1017,14 +1018,12 @@ function openEditor(article: ExtractedArticle, platforms: any[], selectedPlatfor
 
   // 等待 iframe 准备好后发送数据
   const handleEditorReady = (event: MessageEvent) => {
-    try {
-      const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
-      if (data.type === 'EDITOR_READY') {
-        sendDataToEditor(article, platforms, selectedPlatformIds)
-        window.removeEventListener('message', handleEditorReady)
-      }
-    } catch (e) {
-      // ignore
+    // 宿主页面脚本也会 postMessage，必须校验来源 + 安全解析
+    if (!isFromExtensionFrame(event, editorIframe)) return
+    const data = parseExtensionMessage(event)
+    if (data?.type === 'EDITOR_READY') {
+      sendDataToEditor(article, platforms, selectedPlatformIds)
+      window.removeEventListener('message', handleEditorReady)
     }
   }
   window.addEventListener('message', handleEditorReady)
@@ -1104,50 +1103,57 @@ function preprocessForMultiplePlatformsLocal(
 
 /**
  * 监听编辑器消息
+ *
+ * 注意：该 content script 注入到所有页面，宿主页面的第三方脚本也会
+ * postMessage（如 "[tea-sdk]ready"）。这里只处理来自编辑器 iframe 的
+ * CLOSE_EDITOR / START_SYNC，其余消息静默忽略，避免 SyntaxError 刷屏。
  */
 window.addEventListener('message', async (event) => {
-  try {
-    const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
+  const data = parseExtensionMessage(event)
+  if (!data) return
+  if (data.type !== 'CLOSE_EDITOR' && data.type !== 'START_SYNC') return
+  if (!isFromExtensionFrame(event, editorIframe)) return
 
+  try {
     if (data.type === 'CLOSE_EDITOR') {
       closeEditor()
-    } else if (data.type === 'START_SYNC') {
-      // 只处理来自编辑器的 START_SYNC，忽略来自 sync-dialog 的
-      if (!editorIframe) return
-      // 转发同步请求到 background
-      // 编辑器传来的是 HTML content
-      const rawHtml = data.article.content || ''
-      const platforms: string[] = data.platforms || []
-
-      // 从 background 获取各平台的预处理配置
-      const configResponse = await chrome.runtime.sendMessage({
-        type: 'GET_PREPROCESS_CONFIGS',
-        platforms,
-      })
-
-      const configs: Record<string, PreprocessConfig> = configResponse?.configs || {}
-
-      // 为每个平台分别预处理
-      const platformContents = preprocessForMultiplePlatformsLocal(rawHtml, platforms, configs)
-
-      logger.debug('Preprocessed contents for platforms:', Object.keys(platformContents))
-
-      chrome.runtime.sendMessage({
-        type: 'START_SYNC_FROM_EDITOR',
-        article: {
-          ...data.article,
-          // 保留一份默认内容（兼容）
-          html: rawHtml,
-          markdown: htmlToMarkdownNative(rawHtml),
-          // 各平台专属预处理内容
-          platformContents,
-        },
-        platforms,
-        syncId: data.syncId,  // 转发 syncId
-      })
+      return
     }
+
+    // 转发同步请求到 background
+    // 编辑器传来的是 HTML content
+    const article = data.article as (Record<string, unknown> & { content?: string }) | undefined
+    const rawHtml = article?.content || ''
+    const platforms: string[] = (data.platforms as string[]) || []
+
+    // 从 background 获取各平台的预处理配置
+    const configResponse = await chrome.runtime.sendMessage({
+      type: 'GET_PREPROCESS_CONFIGS',
+      platforms,
+    })
+
+    const configs: Record<string, PreprocessConfig> = configResponse?.configs || {}
+
+    // 为每个平台分别预处理
+    const platformContents = preprocessForMultiplePlatformsLocal(rawHtml, platforms, configs)
+
+    logger.debug('Preprocessed contents for platforms:', Object.keys(platformContents))
+
+    chrome.runtime.sendMessage({
+      type: 'START_SYNC_FROM_EDITOR',
+      article: {
+        ...article,
+        // 保留一份默认内容（兼容）
+        html: rawHtml,
+        markdown: htmlToMarkdownNative(rawHtml),
+        // 各平台专属预处理内容
+        platformContents,
+      },
+      platforms,
+      syncId: data.syncId,  // 转发 syncId
+    })
   } catch (e) {
-    logger.error('Error handling editor message:', e)
+    logger.warn('Error handling editor message:', e)
   }
 })
 

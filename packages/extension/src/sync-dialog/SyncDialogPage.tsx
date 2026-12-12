@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import { X } from 'lucide-react'
 import { SyncDialog } from '@/components/sync-dialog'
 import type { Platform, Article, SyncResult, PlatformProgress, DialogStatus } from '@/components/sync-dialog/types'
+import { parseExtensionMessage, isFromParentWindow } from '@/lib/postMessage'
 
 const SELECTED_PLATFORMS_KEY = 'selectedPlatforms'
 
@@ -29,8 +30,10 @@ export function SyncDialogPage() {
   // Listen to messages from parent
   useEffect(() => {
     const handle = (event: MessageEvent) => {
+      if (!isFromParentWindow(event)) return
+      const data = parseExtensionMessage(event)
+      if (!data) return
       try {
-        const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
 
         // Filter by syncId
         if (data.syncId && syncIdRef.current && data.syncId !== syncIdRef.current) return

@@ -9,8 +9,10 @@ export default defineConfig({
     include: ['__tests__/**/*.test.ts'],
   },
   resolve: {
+    extensions: ['.ts', '.tsx', '.mjs', '.js', '.mts', '.jsx', '.json'],
     alias: {
       '@': path.resolve(__dirname, './src'),
+      '@wechatsync/core': path.resolve(__dirname, '../core/src'),
     },
   },
 })

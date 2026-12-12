@@ -2,6 +2,8 @@
  * B站适配器
  */
 import { CodeAdapter, type ImageUploadResult } from '../code-adapter'
+import { parseHTML } from 'linkedom/worker'
+import { convertWebpForUpload } from '../../lib/image-convert'
 import type { Article, AuthResult, SyncResult, PlatformMeta } from '../../types'
 import type { PublishOptions } from '../types'
 import { createLogger } from '../../lib/logger'
@@ -96,27 +98,16 @@ export class BilibiliAdapter extends CodeAdapter {
         }
       }
 
+      // CSRF 只会在 checkAuth 时读取；单独调用（如 CLI 先上传图片）时这里兜底补一次
+      if (!this.csrf) {
+        await this.fetchCsrf()
+      }
+
       if (!this.csrf) {
         throw new Error('获取 CSRF token 失败，请刷新页面后重试')
       }
 
-      // Use pre-processed HTML content directly
-      let content = article.html || ''
-
-      content = await this.processImages(
-        content,
-        (src) => this.uploadImageByUrl(src),
-        {
-          skipPatterns: ['hdslb.com', 'bilibili.com', 'biliimg.com'],
-          onProgress: options?.onImageProgress,
-        }
-      )
-
-      // B站要求所有图片必须在自家 CDN，移除上传失败仍保留原始 URL 的图片
-      content = content.replace(/<img[^>]+src=(?:"([^"]*)"|'([^']*)'|((?:https?:)?\/\/[^\s>"']+|data:[^\s>"']+))[^>]*>/gi, (tag, s1, s2, s3) => {
-        const src = s1 || s2 || s3 || ''
-        return (src.includes('hdslb.com') || src.includes('bilibili.com') || src.includes('biliimg.com')) ? tag : ''
-      })
+      const content = await this.prepareImages(article, options)
 
       const res = await this.postForm<{
         code: number
@@ -147,56 +138,96 @@ export class BilibiliAdapter extends CodeAdapter {
       return this.createResult(true, {
         postId: String(res.data.aid),
         postUrl: draftUrl,
-        draftOnly: options?.draftOnly ?? true,
+        draftOnly: true,
       })
     }).catch((error) => this.createResult(false, {
       error: (error as Error).message,
     }))
   }
 
+  private async prepareImages(article: Article, options?: PublishOptions): Promise<string> {
+    const html = article.html || ''
+    if (!/<img\b/i.test(html)) return html
+    const { document } = parseHTML('')
+    const content = document.createElement('div')
+    content.innerHTML = html
+    const images = Array.from(content.querySelectorAll('img'))
+    const uploaded = new Map<string, ImageUploadResult>()
+
+    for (const [index, image] of images.entries()) {
+      try {
+        const source = image.getAttribute('src') || image.getAttribute('data-src')
+        if (!source) throw new Error('缺少图片地址')
+        const url = new URL(source.startsWith('//') ? `https:${source}` : source, article.source?.url)
+        if (!isBilibiliImage(url)) {
+          let result = uploaded.get(url.href)
+          if (!result) {
+            result = await this.uploadImageByUrl(url.href)
+            uploaded.set(url.href, result)
+          }
+          image.setAttribute('src', result.url)
+          if (result.attrs?.size !== undefined) image.setAttribute('size', String(result.attrs.size))
+        } else {
+          image.setAttribute('src', url.href)
+        }
+        image.removeAttribute('srcset')
+        image.removeAttribute('data-src')
+      } catch (error) {
+        throw new Error(`B 站正文第 ${index + 1} 张图片处理失败：${(error as Error).message}`)
+      }
+      options?.onImageProgress?.(index + 1, images.length)
+    }
+    return content.innerHTML
+  }
+
+  override async uploadImage(file: Blob): Promise<string> {
+    return this.withHeaderRules(this.HEADER_RULES, async () => {
+      await this.fetchCsrf()
+      return (await this.uploadBinary(file)).url
+    })
+  }
+
   protected async uploadImageByUrl(src: string): Promise<ImageUploadResult> {
-    if (!this.csrf) {
-      throw new Error('CSRF token 未获取')
-    }
+    const response = await this.runtime.fetch(src, { credentials: 'omit' })
+    if (!response.ok) throw new Error(`图片下载失败 (HTTP ${response.status})`)
+    return this.uploadBinary(await response.blob())
+  }
 
-    const imageResponse = await fetch(src)
-    if (!imageResponse.ok) {
-      throw new Error('图片下载失败: ' + src)
-    }
-    const imageBlob = await imageResponse.blob()
+  private async uploadBinary(file: Blob): Promise<ImageUploadResult> {
+    if (!this.csrf) throw new Error('CSRF token 未获取，请先在浏览器登录 B 站并刷新创作中心')
+    const { blob, ext } = await convertWebpForUpload(file)
+    if (!blob.size || !ext) throw new Error(`B 站图片格式不支持（${blob.type || '未知格式'}）`)
 
-    const formData = new FormData()
-    formData.append('binary', imageBlob, 'image.jpg')
-    formData.append('csrf', this.csrf)
-
-    const uploadUrl = 'https://api.bilibili.com/x/article/creative/article/upcover'
-    const uploadResponse = await this.runtime.fetch(uploadUrl, {
+    const form = new FormData()
+    form.append('binary', blob, `image.${ext}`)
+    form.append('csrf', this.csrf)
+    const response = await this.runtime.fetch('https://api.bilibili.com/x/article/creative/article/upcover', {
       method: 'POST',
       credentials: 'include',
-      body: formData,
+      body: form,
     })
 
-    const res = await uploadResponse.json() as {
-      code: number
-      message?: string
-      data?: {
-        url: string
-        size: number
-      }
+    let result: { code?: number; message?: string; data?: { url?: string; size?: number } }
+    try {
+      result = await response.json()
+    } catch {
+      const type = response.headers.get('content-type') || '未知响应类型'
+      throw new Error(`B 站图片接口返回非 JSON 响应 (HTTP ${response.status}, ${type})，请确认创作中心登录状态`)
+    }
+    if (!response.ok || result?.code !== 0 || !result.data?.url) {
+      throw new Error(`B 站图片上传失败 (HTTP ${response.status}, code=${result?.code ?? '未知'})：${result?.message || '接口没有返回图片地址'}`)
     }
 
-    logger.debug('Image upload response:', res)
-
-    if (res.code !== 0 || !res.data?.url) {
-      logger.error('image upload failed', { code: res.code, message: res.message, src: src.slice(0, 100) })
-      throw new Error(`图片上传失败 (code=${res.code}): ${res.message || JSON.stringify(res).slice(0, 200)}`)
-    }
-
+    const url = new URL(result.data.url.startsWith('//') ? `https:${result.data.url}` : result.data.url)
+    if (!isBilibiliImage(url)) throw new Error('B 站图片接口未返回可用于草稿的 CDN 地址')
+    url.protocol = 'https:'
     return {
-      url: res.data.url,
-      attrs: {
-        size: String(res.data.size),
-      },
+      url: url.href,
+      attrs: result.data.size === undefined ? undefined : { size: result.data.size },
     }
   }
+}
+
+function isBilibiliImage(url: URL): boolean {
+  return /^https?:$/.test(url.protocol) && /(?:^|\.)(?:hdslb\.com|bilibili\.com|biliimg\.com)$/i.test(url.hostname)
 }

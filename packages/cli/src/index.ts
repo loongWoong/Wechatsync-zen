@@ -99,15 +99,10 @@ async function promptOpenInstallPage(): Promise<void> {
 
 // ============ 图片处理 ============
 
-interface LocalImage {
-  originalRef: string  // 原始引用，如 ![alt](./img.png) 或 <img src="./img.png">
-  localPath: string    // 本地路径
-  absolutePath: string // 绝对路径
-}
+// 捕获图片地址与前后语法，替换时保留 alt、标题和属性。
+const MARKDOWN_IMAGE = /(!\[[^\]]*\]\(\s*<?)([^)]+?)(>?\s*(?:\s+["'][^"']*["'])?\s*\))/g
+const HTML_IMAGE = /(<img\b[^<>]*?\s+src\s*=\s*["'])([^"']+)(["'][^>]*>)/gi
 
-/**
- * MIME 类型映射
- */
 const MIME_TYPES: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -116,52 +111,6 @@ const MIME_TYPES: Record<string, string> = {
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
   '.bmp': 'image/bmp',
-}
-
-/**
- * 查找内容中的本地图片引用
- */
-function findLocalImages(content: string, basePath: string): LocalImage[] {
-  const images: LocalImage[] = []
-  const seen = new Set<string>()
-
-  // Markdown 图片: ![alt](path)
-  const mdImageRegex = /!\[[^\]]*\]\(([^)]+)\)/g
-  let match
-  while ((match = mdImageRegex.exec(content)) !== null) {
-    const imgPath = match[1].trim()
-    // 跳过网络图片和 data URI
-    if (imgPath.startsWith('http://') || imgPath.startsWith('https://') || imgPath.startsWith('data:')) {
-      continue
-    }
-    if (!seen.has(imgPath)) {
-      seen.add(imgPath)
-      images.push({
-        originalRef: match[0],
-        localPath: imgPath,
-        absolutePath: path.resolve(basePath, imgPath),
-      })
-    }
-  }
-
-  // HTML 图片: <img src="path">
-  const htmlImageRegex = /<img[^>]+src=["']([^"']+)["'][^>]*>/gi
-  while ((match = htmlImageRegex.exec(content)) !== null) {
-    const imgPath = match[1].trim()
-    if (imgPath.startsWith('http://') || imgPath.startsWith('https://') || imgPath.startsWith('data:')) {
-      continue
-    }
-    if (!seen.has(imgPath)) {
-      seen.add(imgPath)
-      images.push({
-        originalRef: match[0],
-        localPath: imgPath,
-        absolutePath: path.resolve(basePath, imgPath),
-      })
-    }
-  }
-
-  return images
 }
 
 /**
@@ -186,107 +135,37 @@ function readImageAsBase64(imagePath: string): { data: string; mimeType: string 
 }
 
 /**
- * 将本地图片转换为 data URI（推荐方式）
- * 让各平台适配器自己处理图片上传，确保图片存储在目标平台的图床
+ * 内嵌本地图片，交给每个目标适配器上传到自己的平台。
  */
-function convertImagesToDataUri(
-  content: string,
-  basePath: string
-): { content: string; convertedCount: number; failedCount: number } {
-  const images = findLocalImages(content, basePath)
-
-  if (images.length === 0) {
-    return { content, convertedCount: 0, failedCount: 0 }
-  }
-
-  let processedContent = content
-  let convertedCount = 0
-  let failedCount = 0
-
-  for (const img of images) {
-    const imageData = readImageAsBase64(img.absolutePath)
-    if (!imageData) {
-      console.log(chalk.yellow(`  ⚠ 跳过: ${img.localPath} (文件不存在或格式不支持)`))
-      failedCount++
-      continue
-    }
-
-    // 构建 data URI
-    const dataUri = `data:${imageData.mimeType};base64,${imageData.data}`
-
-    // 替换内容中的引用
-    if (img.originalRef.startsWith('![')) {
-      // Markdown 格式
-      const newRef = img.originalRef.replace(img.localPath, dataUri)
-      processedContent = processedContent.replace(img.originalRef, newRef)
-    } else {
-      // HTML 格式
-      const newRef = img.originalRef.replace(img.localPath, dataUri)
-      processedContent = processedContent.replace(img.originalRef, newRef)
-    }
-
-    console.log(chalk.green(`  ✓ 转换: ${img.localPath}`))
-    convertedCount++
-  }
-
-  return { content: processedContent, convertedCount, failedCount }
-}
-
-/**
- * 上传图片到指定图床并替换内容中的引用（备用方式）
- */
-async function processLocalImages(
-  content: string,
-  basePath: string,
-  bridge: ExtensionBridge,
-  platform: string = 'weibo'
-): Promise<{ content: string; uploadedCount: number; failedCount: number }> {
-  const images = findLocalImages(content, basePath)
-
-  if (images.length === 0) {
-    return { content, uploadedCount: 0, failedCount: 0 }
-  }
-
-  let processedContent = content
-  let uploadedCount = 0
-  let failedCount = 0
-
-  for (const img of images) {
-    if (uploadedCount > 0) {
-      // 图片上传增加 300ms 基础间隔，降低触发平台风控概率
-      await new Promise((r) => setTimeout(r, 300))
-    }
-    const imageData = readImageAsBase64(img.absolutePath)
-    if (!imageData) {
-      console.log(chalk.yellow(`  ⚠ 跳过: ${img.localPath} (文件不存在或格式不支持)`))
-      failedCount++
-      continue
-    }
-
-    try {
-      // 使用分片上传（大图片自动分片）
-      const result = await bridge.uploadImageChunked(imageData.data, imageData.mimeType, platform)
-
-      // 替换内容中的引用
-      if (img.originalRef.startsWith('![')) {
-        // Markdown 格式
-        const newRef = img.originalRef.replace(img.localPath, result.url)
-        processedContent = processedContent.replace(img.originalRef, newRef)
-      } else {
-        // HTML 格式
-        const newRef = img.originalRef.replace(img.localPath, result.url)
-        processedContent = processedContent.replace(img.originalRef, newRef)
+function embedLocalImages(content: string, basePath: string) {
+  const embedded = new Map<string, string>()
+  const unreadable = new Set<string>()
+  const replaceImage = (original: string, prefix: string, source: string, suffix: string) => {
+    const localPath = source.trim()
+    if (!localPath || /^(?:https?:|data:|\/\/)/i.test(localPath)) return original
+    const absolutePath = path.resolve(basePath, localPath)
+    let dataUri = embedded.get(absolutePath)
+    if (!dataUri) {
+      let imageData
+      try {
+        imageData = readImageAsBase64(absolutePath)
+      } catch {
+        // 将读取错误和无法识别的格式一起报告。
       }
-
-      console.log(chalk.green(`  ✓ 上传: ${img.localPath}`))
-      uploadedCount++
-    } catch (error) {
-      console.log(chalk.red(`  ✗ 失败: ${img.localPath} - ${(error as Error).message}`))
-      failedCount++
+      if (!imageData) {
+        unreadable.add(localPath)
+        return original
+      }
+      dataUri = `data:${imageData.mimeType};base64,${imageData.data}`
+      embedded.set(absolutePath, dataUri)
     }
+    return prefix + dataUri + suffix
   }
-
-  return { content: processedContent, uploadedCount, failedCount }
+  return {
+    content: content.replace(MARKDOWN_IMAGE, replaceImage).replace(HTML_IMAGE, replaceImage),
+    count: embedded.size,
+    unreadable: [...unreadable],
+  }
 }
 
 // ============ Markdown/HTML 处理 ============
@@ -484,7 +363,11 @@ function markdownToHtml(markdown: string): string {
   html = html.replace(/`([^`]+)`/g, '<code>$1</code>')
 
   // 图片
-  html = html.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img src="$2" alt="$1" />')
+  html = html.replace(MARKDOWN_IMAGE, (_tag, prefix: string, source: string) => {
+    const alt = prefix.slice(2, prefix.lastIndexOf(']'))
+    const escape = (value: string) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')
+    return `<img src="${escape(source.trim())}" alt="${escape(alt)}" />`
+  })
 
   // 链接
   html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>')
@@ -705,7 +588,7 @@ program
   .option('--cover <url>', '封面图 URL 或本地路径')
   .option('--dry-run', '仅显示将要执行的操作，不实际同步')
   .option('--json', '输出结构化 JSON 结果（供 AI Agent 调用）')
-  .action(async (file: string, options) => {
+  .action(async (file: string, options, command: Command) => {
     const isJson = Boolean(options.json)
     // 检查文件是否存在
     const filePath = path.resolve(file)
@@ -714,6 +597,60 @@ program
         console.log(JSON.stringify({ success: false, error: `文件不存在: ${filePath}` }, null, 2))
       } else {
         console.error(chalk.red(`文件不存在: ${filePath}`))
+      }
+      process.exit(1)
+    }
+
+    // 文件参数被拆成了多个：最常见的是路径中有空格但没加引号，
+    // 例如 `sync ./ 知乎文章.md`，commander 只会把 "./" 当作 file 参数，
+    // 剩下的 "知乎文章.md" 变成多余参数。
+    const extraArgs = command.args.slice(1)
+    if (extraArgs.length > 0) {
+      const merged = command.args.join('')
+      const example = command.args[0].endsWith('/') ? `，例如：sync "${merged}"` : '；文件名里若有空格，请用引号包住完整路径'
+      const error = `检测到多个文件参数（${command.args.join(' ')}）。sync 只接受一个文件路径${example}`
+      if (isJson) {
+        console.log(
+          JSON.stringify(
+            {
+              success: false,
+              error,
+              errorDetail: {
+                code: 'INVALID_FILE',
+                recoverable: true,
+                agent_hint: 'Quote the whole file path, e.g. sync "./my article.md".',
+              },
+            },
+            null,
+            2
+          )
+        )
+      } else {
+        console.error(chalk.red(error))
+      }
+      process.exit(1)
+    }
+
+    if (!fs.statSync(filePath).isFile()) {
+      const error = `"${filePath}" 是目录，请传入具体的 Markdown/HTML 文件路径`
+      if (isJson) {
+        console.log(
+          JSON.stringify(
+            {
+              success: false,
+              error,
+              errorDetail: {
+                code: 'INVALID_FILE',
+                recoverable: true,
+                agent_hint: 'Pass a file path, not a directory.',
+              },
+            },
+            null,
+            2
+          )
+        )
+      } else {
+        console.error(chalk.red(error))
       }
       process.exit(1)
     }
@@ -856,69 +793,34 @@ program
       process.exit(1)
     }
 
-    const bridge = await createBridge({ json: isJson })
-    if (!bridge) {
+    const images = embedLocalImages(parsed.content, path.dirname(filePath))
+    if (images.unreadable.length > 0) {
+      const error = `本地图片无法读取或格式不支持: ${images.unreadable.join(', ')}`
+      if (isJson) {
+        console.log(JSON.stringify({
+          success: false,
+          error,
+          errorDetail: {
+            code: 'LOCAL_IMAGE_NOT_FOUND',
+            recoverable: true,
+            meta: { missing_paths: images.unreadable },
+            agent_hint: 'Verify the image paths and formats referenced in the article and retry.',
+          },
+        }, null, 2))
+      } else {
+        console.error(chalk.red(error))
+      }
       process.exit(1)
     }
 
-    // 处理本地图片：上传到第一个有效目标平台作为图床
-    const fileDir = path.dirname(filePath)
-    const localImages = findLocalImages(parsed.content, fileDir)
+    const bridge = await createBridge({ json: isJson })
+    if (!bridge) process.exit(1)
 
-    let processedMarkdown = markdown
-    let processedHtml = html
-
-    if (localImages.length > 0) {
-      const missingLocal = localImages.filter((img) => !fs.existsSync(img.absolutePath))
-      if (missingLocal.length > 0 && isJson) {
-        bridge.stop()
-        console.log(
-          JSON.stringify(
-            {
-              success: false,
-              error: `本地图片文件不存在: ${missingLocal.map((m) => m.localPath).join(', ')}`,
-              errorDetail: {
-                code: 'LOCAL_IMAGE_NOT_FOUND',
-                recoverable: true,
-                meta: { missing_paths: missingLocal.map((m) => m.localPath) },
-                agent_hint: 'Verify the image paths referenced in the article and retry.',
-              },
-            },
-            null,
-            2
-          )
-        )
-        process.exit(1)
-      }
-
-      const imageHost = validPlatforms[0]
-      if (!isJson) {
-        console.log(chalk.bold(`发现 ${localImages.length} 张本地图片，上传到 ${imageHost}...`))
-        console.log()
-      }
-
-      const imageResult = await processLocalImages(parsed.content, fileDir, bridge, imageHost)
-
-      if (imageResult.uploadedCount > 0) {
-        if (parsed.format === 'markdown') {
-          processedMarkdown = imageResult.content
-          processedHtml = markdownToHtml(imageResult.content)
-        } else {
-          processedHtml = imageResult.content
-        }
-      }
-
-      if (!isJson) {
-        console.log()
-        console.log(
-          `图片上传完成: ${chalk.green(imageResult.uploadedCount + ' 成功')}, ${chalk.red(imageResult.failedCount + ' 失败')}`
-        )
-        if (validPlatforms.length > 1) {
-          console.log(chalk.gray(`(其他平台将从 ${imageHost} 图床转存)`))
-        }
-        console.log()
-      }
+    if (images.count > 0 && !isJson) {
+      console.log(chalk.gray(`已内嵌 ${images.count} 张本地图片，由各目标平台分别上传`))
     }
+    const processedMarkdown = parsed.format === 'markdown' ? images.content : markdown
+    const processedHtml = parsed.format === 'markdown' ? markdownToHtml(images.content) : images.content
 
     const syncSpinner = isJson ? null : ora('正在同步...').start()
 

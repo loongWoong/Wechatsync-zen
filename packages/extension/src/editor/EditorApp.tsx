@@ -4,6 +4,7 @@ import { cn } from '@/lib/utils'
 import { SyncDialog } from '@/components/sync-dialog'
 import type { Platform, SyncResult, PlatformProgress } from '@/components/sync-dialog/types'
 import { createLogger } from '../lib/logger'
+import { parseExtensionMessage, isFromParentWindow } from '../lib/postMessage'
 
 const logger = createLogger('Editor')
 
@@ -48,8 +49,10 @@ export function EditorApp() {
   // Receive messages from parent window
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
+      if (!isFromParentWindow(event)) return
+      const data = parseExtensionMessage(event)
+      if (!data) return
       try {
-        const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
 
         if (data.syncId) {
           if (!currentSyncIdRef.current) {

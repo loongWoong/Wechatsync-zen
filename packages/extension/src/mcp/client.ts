@@ -39,12 +39,16 @@ interface PendingUpload {
   timeoutId: ReturnType<typeof setTimeout>
 }
 
-const DEFAULT_SERVER_URL = 'ws://localhost:9527'
+const DEFAULT_BRIDGE_PORT = 9527
+const DEFAULT_SERVER_URL = `ws://localhost:${DEFAULT_BRIDGE_PORT}`
+const BRIDGE_PROBE_TIMEOUT = 1500
 
 class McpClient {
   private ws: WebSocket | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private serverUrl = DEFAULT_SERVER_URL
+  private enabled = false
+  private bridgeProbe: AbortController | null = null
 
   // 安全验证 token
   private token: string | null = null
@@ -53,14 +57,15 @@ class McpClient {
   private reconnectAttempts = 0
   private lastConnectedAt = 0 // 上次成功连接的时间戳
   private activelyWatched = false // 用户正在查看设置页
-  private readonly WARM_WINDOW = 5 * 60 * 1000 // 5 分钟内视为温热
-  // 温热阶段：刚断开，快速重连
+  private readonly WARM_WINDOW = 2 * 60 * 1000 // 连接建立后 2 分钟内视为温热
+  // 温热阶段：刚断开，快速重连（CLI/MCP 重启时秒连）
   private readonly warmMinInterval = 500   // 500ms
   private readonly warmMaxInterval = 5000  // 5s 封顶
-  // 冷却阶段：本地回环重连开销极低，封顶 3s 确保 CLI/MCP 随时秒连
+  // 冷却阶段：服务端长时间未启动时放慢探测。原来 3s 封顶会让控制台被
+  // "WebSocket connection failed" 刷屏；这里退避到 15s，仍小于 CLI 默认
+  // 30s 的连接等待时间，保证 `wechatsync sync` 不会因退避而过期
   private readonly coldMinInterval = 1000  // 1s
-  private readonly coldMaxInterval = 3000  // 3s 封顶
-  private readonly maxReconnectAttempts = Infinity // mcpEnabled=true 时永远重试
+  private readonly coldMaxInterval = 15000  // 15s 封顶
 
   // 分片上传管理
   private pendingUploads = new Map<string, PendingUpload>()
@@ -86,8 +91,13 @@ class McpClient {
    * 设置服务器地址（支持远程桥接）
    */
   setServerUrl(url: string): void {
-    this.serverUrl = url || DEFAULT_SERVER_URL
+    const serverUrl = url || DEFAULT_SERVER_URL
+    if (this.serverUrl === serverUrl) return
+    const reconnect = this.enabled
+    this.disconnect()
+    this.serverUrl = serverUrl
     logger.debug(`Server URL set to ${this.serverUrl}`)
+    if (reconnect) this.start()
   }
 
   /**
@@ -97,163 +107,122 @@ class McpClient {
     return this.serverUrl
   }
 
-  /**
-   * 连接到 MCP Server
-   */
-  connect(): void {
-    // 清理旧连接
-    if (this.ws) {
-      if (this.ws.readyState === WebSocket.OPEN) {
-        logger.debug('Already connected')
+  start(): void {
+    this.enabled = true
+    void this.connect()
+  }
+
+  private async probeLocalBridge(): Promise<boolean> {
+    const url = new URL(this.serverUrl)
+    const isDefaultLocalBridge = url.protocol === 'ws:' && Number(url.port) === DEFAULT_BRIDGE_PORT && url.pathname === '/' &&
+      !url.search && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+    if (!isDefaultLocalBridge) return true
+
+    const controller = new AbortController()
+    this.bridgeProbe = controller
+    const timeout = setTimeout(() => controller.abort(), BRIDGE_PROBE_TIMEOUT)
+    try {
+      const response = await fetch(`http://${url.hostname}:${DEFAULT_BRIDGE_PORT + 1}/status`, {
+        signal: controller.signal,
+        credentials: 'omit',
+        cache: 'no-store',
+        redirect: 'error',
+      })
+      if (!response.ok) return false
+      const status = await response.json()
+      return status?.mode === 'primary' && typeof status.connected === 'boolean'
+    } catch {
+      return false
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
+
+  private async connect(): Promise<void> {
+    if (!this.enabled || this.ws || this.bridgeProbe || this.reconnectTimer) return
+
+    const serverUrl = this.serverUrl
+    const ready = this.probeLocalBridge()
+    const probe = this.bridgeProbe
+    try {
+      const available = await ready
+      if (!this.enabled || serverUrl !== this.serverUrl || this.bridgeProbe !== probe || this.ws) return
+      this.bridgeProbe = null
+      if (!available) {
+        this.scheduleReconnect()
         return
       }
-      // 清理非 OPEN 状态的连接
-      this.ws.onclose = null
-      this.ws.onerror = null
-      this.ws.onmessage = null
-      this.ws.onopen = null
-      if (this.ws.readyState === WebSocket.CONNECTING) {
-        this.ws.close()
-      }
-      this.ws = null
-    }
 
-    logger.debug(`Connecting to ${this.serverUrl} (attempt ${this.reconnectAttempts + 1})`)
-
-    try {
-      this.ws = new WebSocket(this.serverUrl)
-
-      this.ws.onopen = () => {
+      const ws = new WebSocket(serverUrl)
+      this.ws = ws
+      ws.onopen = () => {
+        this.reconnectAttempts = 0
+        this.lastConnectedAt = Date.now()
         logger.debug('Connected to MCP Server')
-        this.reconnectAttempts = 0 // 重置重连计数
-        this.lastConnectedAt = Date.now() // 记录连接时间
-        if (this.reconnectTimer) {
-          clearTimeout(this.reconnectTimer)
-          this.reconnectTimer = null
-        }
       }
-
-      this.ws.onmessage = (event) => {
-        this.handleMessage(event.data)
-      }
-
-      this.ws.onclose = (event) => {
-        logger.debug(`Disconnected (code: ${event.code}), scheduling reconnect...`)
+      ws.onmessage = event => this.handleMessage(event.data)
+      ws.onclose = () => {
+        if (this.ws !== ws) return
         this.ws = null
         this.scheduleReconnect()
       }
-
-      this.ws.onerror = () => {
-        // error 事件后通常会触发 close，不需要在这里重连
-        logger.debug('Connection error')
-      }
+      ws.onerror = () => logger.debug('Connection error')
     } catch (error) {
-      logger.error('Connection failed:', error)
-      this.ws = null
+      if (!this.enabled || serverUrl !== this.serverUrl) return
+      this.bridgeProbe = null
+      logger.debug('Connection failed:', error)
       this.scheduleReconnect()
     }
   }
 
-  /**
-   * 断开连接
-   */
   disconnect(): void {
-    this.reconnectAttempts = this.maxReconnectAttempts // 防止自动重连
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer)
-      this.reconnectTimer = null
-    }
+    this.enabled = false
+    this.reconnectAttempts = 0
+    this.lastConnectedAt = 0
+    this.bridgeProbe?.abort()
+    this.bridgeProbe = null
+    this.clearReconnectTimer()
     if (this.ws) {
-      this.ws.onclose = null // 防止触发重连
+      this.ws.onopen = null
+      this.ws.onmessage = null
+      this.ws.onclose = null
+      this.ws.onerror = null
       this.ws.close()
       this.ws = null
     }
   }
 
-  /**
-   * 检查是否已连接
-   */
   isConnected(): boolean {
     return this.ws?.readyState === WebSocket.OPEN
   }
 
-  /**
-   * 计划重连（指数退避）
-   */
-  private scheduleReconnect(): void {
-    if (this.reconnectTimer) return
-
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      logger.debug('Max reconnect attempts reached, stopping')
-      return
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
     }
-
-    // 只在 MCP 启用时重连，避免无意义的后台重试消耗资源
-    chrome.storage.local.get('mcpEnabled').then(storage => {
-      if (!storage.mcpEnabled) {
-        logger.debug('MCP disabled, skip reconnect')
-        return
-      }
-      this._doScheduleReconnect()
-    }).catch(() => this._doScheduleReconnect())
   }
 
-  private _doScheduleReconnect(): void {
-    // 温热/冷却双阶段退避
-    const timeSinceLastConnection = Date.now() - this.lastConnectedAt
+  private scheduleReconnect(): void {
+    if (!this.enabled || this.reconnectTimer) return
     const isWarm = this.activelyWatched
-      || (this.lastConnectedAt > 0 && timeSinceLastConnection < this.WARM_WINDOW)
-
-    let interval: number
-    if (isWarm) {
-      // 温热：刚断开，server 可能在重启，快速重连
-      // 500ms, 1s, 2s, 4s, 5s, 5s, ...
-      interval = Math.min(
-        this.warmMinInterval * Math.pow(2, this.reconnectAttempts),
-        this.warmMaxInterval
-      )
-    } else {
-      // 冷却：长时间未连接，server 可能没启动，慢速重试
-      // 10s, 20s, 40s, 60s, 60s, ...
-      interval = Math.min(
-        this.coldMinInterval * Math.pow(2, this.reconnectAttempts),
-        this.coldMaxInterval
-      )
-    }
-
-    logger.debug(`Reconnecting in ${interval / 1000}s (${isWarm ? 'warm' : 'cold'})...`)
-
-    this.reconnectAttempts++
+      || (this.lastConnectedAt > 0 && Date.now() - this.lastConnectedAt < this.WARM_WINDOW)
+    const min = isWarm ? this.warmMinInterval : this.coldMinInterval
+    const max = isWarm ? this.warmMaxInterval : this.coldMaxInterval
+    const interval = Math.min(min * Math.pow(2, this.reconnectAttempts++), max)
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
-      this.connect()
+      void this.connect()
     }, interval)
   }
 
-  /**
-   * 设置用户是否正在关注连接状态（如打开设置页）
-   * 关注时使用温热策略快速重连
-   */
   setActivelyWatched(active: boolean): void {
+    const becameActive = active && !this.activelyWatched
     this.activelyWatched = active
-    // 开始关注时，如果未连接，立即尝试重连
-    if (active && !this.isConnected()) {
+    if (becameActive && this.enabled && !this.isConnected()) {
       this.reconnectAttempts = 0
-      if (this.reconnectTimer) {
-        clearTimeout(this.reconnectTimer)
-        this.reconnectTimer = null
-      }
-      this.connect()
-    }
-  }
-
-  /**
-   * 重置重连计数（供外部调用）
-   */
-  resetReconnect(): void {
-    this.reconnectAttempts = 0
-    if (!this.isConnected()) {
-      this.connect()
+      this.clearReconnectTimer()
+      void this.connect()
     }
   }
 
@@ -576,7 +545,7 @@ export const mcpClient = new McpClient()
 
 // 启动连接（在 background 中调用）
 export function startMcpClient(): void {
-  mcpClient.resetReconnect()
+  mcpClient.start()
 }
 
 // 停止连接

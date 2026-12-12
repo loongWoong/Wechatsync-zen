@@ -366,13 +366,6 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
       const url = message.payload.url
       await chrome.storage.local.set({ mcpServerUrl: url || '' })
       mcpClient.setServerUrl(url)
-      // 地址变更后，断开重连
-      if (mcpClient.isConnected()) {
-        mcpClient.disconnect()
-        mcpClient.resetReconnect()
-      } else {
-        mcpClient.resetReconnect()
-      }
       return { success: true }
     }
 
@@ -661,10 +654,17 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
  * 创建右键菜单
  */
 function createContextMenu() {
-  chrome.contextMenus.create({
-    id: 'wechatsync-open-editor',
+  const options = {
     title: '同步助手 - 提取并编辑文章',
-    contexts: ['page', 'selection'],
+    contexts: ['page', 'selection'] as chrome.contextMenus.ContextType[],
+  }
+  const id = 'wechatsync-open-editor'
+  chrome.contextMenus.update(id, options, () => {
+    if (!chrome.runtime.lastError) return
+    chrome.contextMenus.create({ id, ...options }, () => {
+      const error = chrome.runtime.lastError
+      if (error) logger.warn('创建右键菜单失败:', error.message)
+    })
   })
 }
 
@@ -754,14 +754,16 @@ chrome.runtime.onInstalled.addListener(async details => {
 
   // 升级时打开 changelog 页面
   if (details.reason === 'update') {
-    const previousVersion = details.previousVersion || '0.0.0'
+    const previousVersion = details.previousVersion
     const currentVersion = chrome.runtime.getManifest().version
 
     // 重要版本升级时显示更新日志
     const showChangelogVersions = ['2.0.8', '2.0.9', '2.0.10']
     if (
-      showChangelogVersions.includes(currentVersion) ||
-      (previousVersion.startsWith('1.') && currentVersion.startsWith('2.'))
+      previousVersion && previousVersion !== currentVersion && (
+        showChangelogVersions.includes(currentVersion) ||
+        (previousVersion.startsWith('1.') && currentVersion.startsWith('2.'))
+      )
     ) {
       chrome.tabs.create({
         url: 'https://www.wechatsync.com/changelog?from=' + previousVersion + '&to=' + currentVersion,

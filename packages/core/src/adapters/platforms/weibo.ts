@@ -59,9 +59,15 @@ export class WeiboAdapter extends CodeAdapter {
         return {
           isAuthenticated: true,
           userId: config.uid,
-          username: config.nick,
+          username: config.nick || config.uid,
           avatar: config.avatar_large,
         }
+      }
+
+      // 兜底：SUB 是微博的登录态 cookie。编辑器页改版后仍能识别已登录状态
+      if (await this.hasLoginCookie()) {
+        logger.debug('SUB cookie found, treat as authenticated')
+        return { isAuthenticated: true, username: '微博用户' }
       }
 
       return { isAuthenticated: false }
@@ -72,43 +78,97 @@ export class WeiboAdapter extends CodeAdapter {
   }
 
   /**
-   * 获取用户配置 (从编辑器页面解析)
+   * 微博登录态检查：SUB cookie 仅在登录后存在
+   */
+  private async hasLoginCookie(): Promise<boolean> {
+    try {
+      const cookies = await this.runtime.cookies.get('weibo.com')
+      return cookies.some(cookie => cookie.name === 'SUB' && Boolean(cookie.value))
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * 获取用户配置
+   *
+   * 旧版从 card.weibo.com 编辑器页内联的 config 解析；该页面已改版，
+   * 未登录时会跳转 weibo.com，登录后也不一定再有 config，因此这里做多级兜底：
+   * 1. 编辑器页 config: JSON.parse('...')
+   * 2. 编辑器页 / 微博首页的 $CONFIG['uid']
    */
   private async getUserConfig(): Promise<WeiboUserConfig | null> {
     if (this.userConfig) {
       return this.userConfig
     }
 
-    const response = await this.runtime.fetch('https://card.weibo.com/article/v5/editor', {
-      credentials: 'include',
-    })
-    const html = await response.text()
+    try {
+      const response = await this.runtime.fetch('https://card.weibo.com/article/v5/editor', {
+        credentials: 'include',
+      })
+      const html = await response.text()
 
-    const configMatch = html.match(/config:\s*JSON\.parse\('(.+?)'\)/)
-    if (!configMatch) {
-      logger.error('Failed to find config in HTML')
-      return null
+      const config = this.parseUserConfig(html)
+      if (config) {
+        this.userConfig = config
+        logger.debug('User config:', this.userConfig)
+        return config
+      }
+    } catch (e) {
+      logger.debug('Failed to load weibo editor page:', e)
     }
 
+    // 编辑器页不可用时，退回微博首页的内联 $CONFIG
     try {
-      const configJson = configMatch[1].replace(/\\'/g, "'").replace(/\\\\/g, '\\')
-      const config = JSON.parse(configJson)
-
-      if (!config.uid) {
-        return null
+      const home = await this.runtime.fetch('https://weibo.com/', { credentials: 'include' })
+      const homeHtml = await home.text()
+      const config = this.parseHomeConfig(homeHtml)
+      if (config) {
+        this.userConfig = config
+        logger.debug('User config (from home page):', this.userConfig)
+        return config
       }
-
-      this.userConfig = {
-        uid: String(config.uid),
-        nick: config.nick || '',
-        avatar_large: config.avatar_large || '',
-      }
-
-      logger.debug('User config:', this.userConfig)
-      return this.userConfig
     } catch (e) {
-      logger.error('Failed to parse config:', e)
-      return null
+      logger.debug('Failed to load weibo home page:', e)
+    }
+
+    // 未登录是正常情况，不能打 error，否则每次检查登录都会刷错误日志
+    logger.debug('weibo user config not found (probably not logged in)')
+    return null
+  }
+
+  private parseUserConfig(html: string): WeiboUserConfig | null {
+    const configMatch = html.match(/config:\s*JSON\.parse\('(.+?)'\)/)
+    if (configMatch) {
+      try {
+        const configJson = configMatch[1].replace(/\\'/g, "'").replace(/\\\\/g, '\\')
+        const config = JSON.parse(configJson) as { uid?: string | number; nick?: string; avatar_large?: string }
+        if (config.uid) {
+          return {
+            uid: String(config.uid),
+            nick: config.nick || '',
+            avatar_large: config.avatar_large || '',
+          }
+        }
+      } catch (e) {
+        logger.warn('Failed to parse weibo config:', e)
+      }
+    }
+
+    return this.parseHomeConfig(html)
+  }
+
+  /** 从页面内联 $CONFIG 中提取用户信息 */
+  private parseHomeConfig(html: string): WeiboUserConfig | null {
+    const uidMatch = html.match(/\$CONFIG\['uid'\]\s*=\s*['"]?(\d+)/)
+    if (!uidMatch || uidMatch[1] === '0') return null
+
+    const nickMatch = html.match(/\$CONFIG\['nick'\]\s*=\s*['"]([^'"]*)['"]/)
+    const avatarMatch = html.match(/\$CONFIG\['avatar_large'\]\s*=\s*['"]([^'"]*)['"]/)
+    return {
+      uid: uidMatch[1],
+      nick: nickMatch?.[1] || '',
+      avatar_large: avatarMatch?.[1] || '',
     }
   }
 

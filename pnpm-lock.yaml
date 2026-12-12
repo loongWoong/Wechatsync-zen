@@ -94,6 +94,9 @@ importers:
       '@types/marked':
         specifier: ^6.0.0
         version: 6.0.0
+      '@types/mdast':
+        specifier: ^4.0.4
+        version: 4.0.4
       hast-util-to-string:
         specifier: ^3.0.0
         version: 3.0.1
@@ -185,6 +188,9 @@ importers:
       juice:
         specifier: ^11.0.3
         version: 11.1.0
+      linkedom:
+        specifier: ^0.18.12
+        version: 0.18.12
       lucide-react:
         specifier: ^0.303.0
         version: 0.303.0(react@18.3.1)

@@ -110,6 +110,8 @@ export default defineConfig(({ mode }) => {
       'import.meta.env.DEV': JSON.stringify(isDev),
     },
   resolve: {
+    // tsc 构建生成与源码同名的 .js，开发和快速构建始终使用最新的 TS 源码。
+    extensions: ['.ts', '.tsx', '.mjs', '.js', '.mts', '.jsx', '.json'],
     alias: {
       '@': resolve(__dirname, 'src'),
       '@wechatsync/core': resolve(__dirname, '../core/src'),

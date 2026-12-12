@@ -5,6 +5,7 @@
 import { createLogger } from '../lib/logger'
 import { htmlToMarkdownNative } from '@wechatsync/core'
 import { preprocessContentString, backupAndSimplifyCodeBlocks, restoreCodeBlocks } from '../lib/content-processor'
+import { parseExtensionMessage, isFromExtensionFrame } from '../lib/postMessage'
 
 const logger = createLogger('WeixinEditor')
 
@@ -135,17 +136,16 @@ async function openSyncDialog() {
   document.body.appendChild(dialogContainer)
 
   const handleReady = (event: MessageEvent) => {
-    try {
-      const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
-      if (data.type === 'SYNC_DIALOG_READY') {
-        window.removeEventListener('message', handleReady)
-        dialogIframe?.contentWindow?.postMessage(JSON.stringify({
-          type: 'INIT_DATA',
-          article,
-          platforms,
-        }), '*')
-      }
-    } catch { /* ignore */ }
+    if (!isFromExtensionFrame(event, dialogIframe)) return
+    const data = parseExtensionMessage(event)
+    if (data?.type === 'SYNC_DIALOG_READY') {
+      window.removeEventListener('message', handleReady)
+      dialogIframe?.contentWindow?.postMessage(JSON.stringify({
+        type: 'INIT_DATA',
+        article,
+        platforms,
+      }), '*')
+    }
   }
   window.addEventListener('message', handleReady)
 }
@@ -160,9 +160,13 @@ function closeSyncDialog() {
 
 // Listen to messages from iframe
 window.addEventListener('message', (event) => {
-  try {
-    const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
+  // 页面脚本也会 postMessage，只处理来自同步对话框 iframe 的消息
+  const data = parseExtensionMessage(event)
+  if (!data) return
+  if (data.type !== 'CLOSE_SYNC_DIALOG' && data.type !== 'START_SYNC') return
+  if (!isFromExtensionFrame(event, dialogIframe)) return
 
+  try {
     if (data.type === 'CLOSE_SYNC_DIALOG') {
       closeSyncDialog()
     } else if (data.type === 'START_SYNC') {

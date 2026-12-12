@@ -1,8 +1,13 @@
 import { unified } from 'unified'
+import type { Root } from 'mdast'
 import remarkParse from 'remark-parse'
 import remarkGfm from 'remark-gfm'
 import { visit } from 'unist-util-visit'
 import { parseHTML } from 'linkedom/worker'
+
+export function parseMarkdownTree(markdown: string): Root {
+  return unified().use(remarkParse).use(remarkGfm).parse(markdown)
+}
 
 /**
  * 只替换 Markdown 中真实的图片节点，保留代码、公式和其他原文。
@@ -14,7 +19,7 @@ export async function uploadMarkdownImages(
   uploadImage: (src: string) => Promise<string>,
   onProgress?: (current: number, total: number) => void
 ): Promise<string> {
-  const tree = unified().use(remarkParse).use(remarkGfm).parse(markdown)
+  const tree = parseMarkdownTree(markdown)
   const definitions = new Map<string, { url: string; title?: string | null }>()
   visit(tree, 'definition', (node) => {
     if (!definitions.has(node.identifier)) definitions.set(node.identifier, node)
